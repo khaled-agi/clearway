@@ -35,9 +35,11 @@ const saveUsers = (u) => writeJsonFile(path.join(DATA, 'users.json'), u);
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' };
 
+let v2Route = null;
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
+    if (await (v2Route || (v2Route = require('./v2.js')({ json, readJson, currentUser, readJsonFile, writeJsonFile, wsFile, DATA, PUBLIC })))(req, res, url)) return;
     if (req.method === 'GET' && url.pathname === '/api/health') { const h = await llm.health(); return json(res, 200, { ok: true, auth: true, live: h.live, model: h.model, provider: h.provider, local: h.local, web: h.web, vision: h.vision, llm: h }); }
     if (url.pathname.startsWith('/api/auth/')) return auth(req, res, url);
     if (url.pathname === '/api/state') return state(req, res);
@@ -45,8 +47,6 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/analyze') return analyze(req, res);
     if (req.method === 'GET' && url.pathname === '/api/tariff') return tariff(url, res);
     if (req.method === 'POST' && url.pathname === '/api/assess') return assess(req, res);
-    if (req.method === 'POST' && url.pathname === '/api/chat') return chatIntent(req, res);
-    if (req.method === 'POST' && url.pathname === '/api/chat/reply') return chatReply(req, res);
     if (req.method === 'GET' && url.pathname === '/api/measures') return measures(url, res);
     if (req.method === 'GET' && url.pathname === '/api/rulings') return rulings(url, res);
     if (req.method === 'GET' && url.pathname === '/api/kb') return json(res, 200, kb.status());
@@ -89,10 +89,10 @@ async function auth(req, res, url) {
     const db = USERS(); if (db.users.some(u => u.email === email)) return json(res, 409, { error: 'An account with this email already exists — sign in instead.' });
     // invited? join the inviting workspace
     const ROLES = ['Importer', 'Factory', 'Forwarder', 'Broker'];
-    let wsId = null, role = ROLES.includes(body.role) ? body.role : 'Importer';
+    let wsId = null, role = ROLES.includes(body.role) ? body.role : 'Broker';
     fs.mkdirSync(path.join(DATA, 'workspaces'), { recursive: true });
     for (const f of fs.readdirSync(path.join(DATA, 'workspaces'))) { const ws = readJsonFile(path.join(DATA, 'workspaces', f), null); const inv = ws && (ws.invites || []).find(i => i.email === email); if (inv) { wsId = ws.id; role = inv.role; ws.invites = ws.invites.filter(i => i.email !== email); ws.members.push({ email, role, company: body.company || '' }); writeJsonFile(wsFile(ws.id), ws); break; } }
-    if (!wsId) { wsId = 'ws_' + crypto.randomBytes(6).toString('hex'); writeJsonFile(wsFile(wsId), { id: wsId, name: body.company || email.split('@')[1], members: [{ email, role: 'Importer' }], invites: [], state: null, updatedAt: Date.now() }); }
+    if (!wsId) { wsId = 'ws_' + crypto.randomBytes(6).toString('hex'); writeJsonFile(wsFile(wsId), { id: wsId, name: body.company || email.split('@')[1], members: [{ email, role }], invites: [], state: null, updatedAt: Date.now() }); }
     const user = { id: 'u_' + crypto.randomBytes(6).toString('hex'), email, name: body.name || '', company: body.company || '', pw: hashPw(String(body.password)), workspaceId: wsId, role, createdAt: Date.now() };
     db.users.push(user); setSession(res, db, user.id);
     return json(res, 200, { user: publicUser(user) });
@@ -108,7 +108,7 @@ async function auth(req, res, url) {
 async function state(req, res) {
   const c = currentUser(req); if (!c) return json(res, 401, { error: 'sign in required' });
   const ws = readJsonFile(wsFile(c.user.workspaceId), null); if (!ws) return json(res, 404, { error: 'workspace missing' });
-  if (req.method === 'GET') return json(res, 200, { state: ws.state, updatedAt: ws.updatedAt, workspace: { id: ws.id, name: ws.name, members: ws.members, invites: ws.invites } });
+  if (req.method === 'GET') return json(res, 200, { state: ws.state, portal: ws.portal || {}, updatedAt: ws.updatedAt, workspace: { id: ws.id, name: ws.name, members: ws.members, invites: ws.invites } });
   if (req.method === 'PUT') { const body = await readJson(req); if (!body || typeof body !== 'object') return json(res, 400, { error: 'bad json' }); ws.state = body.state; ws.updatedAt = Date.now(); if (body.workspaceName) ws.name = body.workspaceName; writeJsonFile(wsFile(ws.id), ws); return json(res, 200, { ok: true, updatedAt: ws.updatedAt }); }
   json(res, 405, { error: 'method not allowed' });
 }
@@ -263,49 +263,6 @@ async function assess(req, res) {
 /* ------------------------------------------------------------------
    Chat intent extraction — small, fast, structured. The browser does the rest with local data.
    ------------------------------------------------------------------ */
-const REPLY_SYSTEM = `You are ClearWay's assistant for small importers and their factories, forwarders and brokers. You write the reply the user reads.
-Rules:
-- Use ONLY the facts provided (ClearWay's computed requirements, classification, costs and workspace records). Do not add regulations, numbers or deadlines that are not in the facts. If something is uncertain or coverage is marked thin/partial, say a licensed broker should confirm.
-- Lead with the direct answer in 1–2 sentences, then what matters most and why, then the first 2–4 concrete next steps.
-- Be specific: name the requirements, agencies, codes, amounts and record ids from the facts.
-- Plain, warm, professional. Under 170 words. Use short paragraphs and "- " bullets; **bold** sparingly. No headings, no tables, no preamble like "Sure".`;
-async function chatReply(req, res) {
-  const b = (await readJson(req)) || {};
-  if (!llm.enabled()) return json(res, 200, { simulated: true });
-  const user = `User (${b.role || 'Importer'}) asked: """${String(b.text || '').slice(0, 1200)}"""\n\nFacts computed by ClearWay:\n${String(b.facts || '').slice(0, 9000)}${b.context ? '\n\nWorkspace snapshot (JSON, may be truncated):\n' + JSON.stringify(b.context).slice(0, 6000) : ''}`;
-  try { const out = await llm.complete({ system: REPLY_SYSTEM, user, maxTokens: 900, json: false, fast: false }); json(res, 200, { text: out.text.trim(), model: out.model, provider: out.provider }); }
-  catch (e) { json(res, 200, { error: e.message }); }
-}
-
-async function chatIntent(req, res) {
-  const b = (await readJson(req)) || {};
-  if (!llm.enabled()) return json(res, 200, { simulated: true });
-  const ctx = JSON.stringify(b.context || {}).slice(0, 14000);
-  const prompt = `You are the assistant inside ClearWay, a shipment-compliance app for importers and their factories, forwarders and brokers. The user is a ${b.role || 'Importer'}.
-Workspace snapshot (JSON, may be truncated): ${ctx}
-
-User message: """${String(b.text || '').slice(0, 1200)}"""
-
-Decide what the app should do. Intents:
-- check: user describes a product to import/export (extract desc = the product only, without quantities; origin = ISO2 country of manufacture/departure; dest = destination market US|CA|EU|UK|CN — map cities to their country: Montreal→CA, Hamburg→EU, London→UK; mode Ocean|Air|Express; units; value in USD)
-- status: what is blocked / at risk / changed
-- followups: draft messages to suppliers/partners
-- deadlines: what is due when
-- file: where/how to file government forms (dest)
-- cost: freight, duty, landed cost
-- find: open a specific product/shipment (productName/shipmentId from snapshot)
-- start: begin an action — one of newShipment, addProduct, invite (email, role), assess (productName, dest), markFixed (shipmentId, blockerTitle), advance (shipmentId)
-- answer: any other question answerable from the snapshot — write the answer in 2–5 sentences, cite record ids/names, no invention
-Return JSON only: {"intent":"...","desc":"","origin":"","dest":"","mode":"","units":null,"value":null,"productName":null,"shipmentId":null,"action":null,"email":null,"role":null,"blockerTitle":null,"answer":null,"related":[{"type":"shipment|product","id":""}]}`;
-  try {
-    const out = await llm.complete({ user: prompt, maxTokens: 700, json: true, fast: true }); const text = out.text;
-    const j = extractJson(text); if (!j) return json(res, 200, { simulated: true });
-    const clean = {}; Object.entries(j).forEach(([k, v]) => { if (v !== null && v !== '' && v !== undefined) clean[k] = v; });
-    if (!clean.intent) clean.intent = 'help';
-    json(res, 200, clean);
-  } catch (e) { json(res, 200, { simulated: true }); }
-}
-
 /* ------------------------------------------------------------------
    Official import measures & conditions for a commodity code (UK Trade Tariff API; EU shown as approximation).
    These are the document codes customs actually demands at the border (e.g. C644, Y900, N853).

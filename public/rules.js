@@ -101,7 +101,7 @@ const ATTRS=[
   ['chemical','Chemical, fragrance or flammable',/candle|fragrance|scent|perfume|cleaner|detergent|glue|paint|aerosol|solvent|ink/i],
   ['medical','Medical, health or PPE claim',/medical|thermometer|mask|blood|pulse|glucose|bandage|first aid|massager|ppe/i],
   ['food','Food, drink, supplement or agricultural product',/snack|\btea\b|coffee|supplement|vitamin|candy|chocolate|spice|sauce|\bsoy|bean|rice|grain|wheat|corn|maize|seed|nut|peanut|almond|fruit|vegetable|garlic|ginger|mushroom|meat|fish|seafood|shrimp|honey|flour|noodle|oil\b|sugar|juice|wine|beer|milk|dairy|egg|herb|cocoa|cereal|lentil|pea\b|chickpea|sesame/i],
-  ['plant','Raw plant / agricultural commodity (phytosanitary)',/^$/],
+  ['plant','Raw plant / agricultural commodity (phytosanitary)',/(?!)/],
   ['supplement','Dietary supplement / natural health product',/supplement|vitamin|capsule|probiotic|protein powder|collagen|herbal extract|gummies/i],
   ['consumer','Sold to consumers (retail packaging)',/.*/],
 ];
